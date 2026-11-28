@@ -3,7 +3,6 @@ set(KIOFUSE_TEST_SOURCES
 	fileopstest.cpp)
 
 find_package(Qt${QT_MAJOR_VERSION}Test CONFIG REQUIRED)
-find_package(Qt${QT_MAJOR_VERSION}DBus CONFIG REQUIRED)
 
 qt_add_dbus_interface(KIOFUSE_TEST_SOURCES org.kde.KIOFuse.VFS.xml kiofuse_interface)
 qt_add_dbus_interface(KIOFUSE_TEST_SOURCES org.kde.KIOFuse.Private.xml kiofuseprivate_interface)
