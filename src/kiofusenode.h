@@ -8,11 +8,13 @@
 
 #include <fuse_lowlevel.h>
 
+#include <deque>
 #include <functional>
 #include <vector>
 #include <chrono>
 
 #include <QObject>
+#include <QPointer>
 #include <QUrl>
 #include <QString>
 
@@ -118,6 +120,9 @@ Q_SIGNALS:
 class KIOFuseRemoteFileJobBasedFileNode : public KIOFuseRemoteFileNode {
 public:
 	using KIOFuseRemoteFileNode::KIOFuseRemoteFileNode;
+	QPointer<KIO::FileJob> m_readJob;
+	bool m_reading = false;
+	std::deque<std::function<void()>> m_waitingReads;
 };
 
 class KIOFuseSymLinkNode : public KIOFuseRemoteNodeInfo, public KIOFuseNode {
