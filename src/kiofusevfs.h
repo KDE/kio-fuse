@@ -220,4 +220,5 @@ private:
 
 	/** @see setUseFileJob() */
 	bool m_useFileJob;
+	int m_openReadJobs = 0;
 };

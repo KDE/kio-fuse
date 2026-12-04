@@ -80,6 +80,16 @@ struct KIOFuseVFS::FuseLLOps : public fuse_lowlevel_ops
 
 constexpr double AUTOMOUNT_FAILURE_TIMEOUT = 30.0;
 
+/** Each open file occupies a worker, and KIO only allows a few of them per host. */
+constexpr int MAX_OPEN_READ_JOBS = 2;
+constexpr std::chrono::milliseconds READ_JOB_IDLE_TIMEOUT{500};
+
+static int maxWorkersPerHost(const QString &scheme)
+{
+	const int perHost = KProtocolInfo::maxWorkersPerHost(scheme);
+	return perHost ? perHost : KProtocolInfo::maxWorkers(scheme);
+}
+
 const struct KIOFuseVFS::FuseLLOps KIOFuseVFS::fuse_ll_ops;
 const std::chrono::steady_clock::duration KIOFuseRemoteNodeInfo::ATTR_TIMEOUT = std::chrono::seconds(30);
 std::chrono::steady_clock::time_point g_timeoutEpoch = {};
@@ -1337,22 +1347,46 @@ void KIOFuseVFS::read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fu
 			return;
 		}
 
-		if(remoteNode->m_reading)
+		const QUrl url = that->remoteUrl(remoteNode);
+		const bool alreadyOpen = remoteNode->m_readJob;
+		const bool keepOpen = alreadyOpen || (that->m_openReadJobs < MAX_OPEN_READ_JOBS && maxWorkersPerHost(url.scheme()) > MAX_OPEN_READ_JOBS);
+
+		if(keepOpen && remoteNode->m_reading)
 		{
 			remoteNode->m_waitingReads.push_back([=] { read(req, ino, size, off, nullptr); });
 			return;
 		}
-		remoteNode->m_reading = true;
 
-		const bool alreadyOpen = remoteNode->m_readJob;
-		if(!alreadyOpen)
-			remoteNode->m_readJob = KIO::open(that->remoteUrl(remoteNode), QIODevice::ReadOnly);
+		auto *fileJob = alreadyOpen ? remoteNode->m_readJob.data() : KIO::open(url, QIODevice::ReadOnly);
+		if(keepOpen)
+		{
+			remoteNode->m_reading = true;
+			if(alreadyOpen)
+				remoteNode->m_idleTimer->stop();
+			else
+			{
+				that->m_openReadJobs += 1;
+				remoteNode->m_readJob = fileJob;
+				remoteNode->m_idleTimer = new QTimer(fileJob);
+				remoteNode->m_idleTimer->setSingleShot(true);
+				connect(remoteNode->m_idleTimer, &QTimer::timeout, fileJob, [=] { remoteNode->closeReadJob(); });
+				connect(fileJob, &KIO::FileJob::result, that, [=] {
+					that->m_openReadJobs -= 1;
+					if(remoteNode->m_readJob == fileJob)
+						remoteNode->m_readJob = nullptr;
+				});
+			}
+		}
 
-		auto *fileJob = remoteNode->m_readJob.data();
 		auto *thisRead = new QObject(fileJob);
 		const auto done = [=] {
 			fileJob->disconnect(thisRead);
 			thisRead->deleteLater();
+			if(!keepOpen)
+			{
+				fileJob->close();
+				return;
+			}
 			remoteNode->m_reading = false;
 			while(!remoteNode->m_reading && !remoteNode->m_waitingReads.empty())
 			{
@@ -1360,53 +1394,70 @@ void KIOFuseVFS::read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fu
 				remoteNode->m_waitingReads.pop_front();
 				next();
 			}
+			if(!remoteNode->m_reading && remoteNode->m_readJob)
+				remoteNode->m_idleTimer->start(READ_JOB_IDLE_TIMEOUT);
 		};
 
 		connect(fileJob, &KIO::FileJob::result, thisRead, [=] (auto *job) {
 			// All errors come through this signal, so error-handling is done here
-			fuse_reply_err(req, job->error() ? kioErrorToFuseError(job->error()) : EIO);
-			remoteNode->m_readJob = nullptr;
-			done();
-		});
-		connect(fileJob, &KIO::FileJob::open, thisRead, [=] {
-			remoteNode->m_stat.st_size = fileJob->size();
-			fileJob->seek(off);
-		});
-		connect(fileJob, &KIO::FileJob::position, thisRead, [=] (auto *job, KIO::filesize_t offset) {
-			Q_UNUSED(job);
-			if(off_t(offset) != off)
-			{
-				fuse_reply_err(req, EIO);
+			if(job->error() || keepOpen)
+				fuse_reply_err(req, job->error() ? kioErrorToFuseError(job->error()) : EIO);
+			if(keepOpen)
 				done();
-				return;
-			}
-			auto actualSize = remoteNode->m_stat.st_size;
-			// Reading over the end
-			if(off >= off_t(actualSize))
-				actualSize = 0;
-			else
-				actualSize = std::min(off_t(actualSize) - off, off_t(size));
-			fileJob->read(actualSize);
-			QByteArray buffer;
-			buffer.reserve(actualSize);
-			connect(fileJob, &KIO::FileJob::data, thisRead, [=] (auto *readJob, const QByteArray &data) mutable {
-				Q_UNUSED(readJob);
-				int bytesToAppend = qMin<off_t>(data.size(), actualSize);
-				buffer.append(data.constData(), bytesToAppend);
-				actualSize -= bytesToAppend;
-
-				if(actualSize > 0)
+		});
+		const auto readBlock = [=] {
+			fileJob->seek(off);
+			connect(fileJob, &KIO::FileJob::position, thisRead, [=] (auto *job, KIO::filesize_t offset) {
+				Q_UNUSED(job);
+				if(off_t(offset) != off)
 				{
-					// Keep reading until we get all the data we need.
-					fileJob->read(actualSize);
+					fuse_reply_err(req, EIO);
+					done();
 					return;
 				}
-				fuse_reply_buf(req, buffer.constData(), buffer.size());
-				done();
+				auto actualSize = remoteNode->m_stat.st_size;
+				// Reading over the end
+				if(off >= off_t(actualSize))
+					actualSize = 0;
+				else
+					actualSize = std::min(off_t(actualSize) - off, off_t(size));
+				fileJob->read(actualSize);
+				QByteArray buffer;
+				buffer.reserve(actualSize);
+				connect(fileJob, &KIO::FileJob::data, thisRead, [=] (auto *readJob, const QByteArray &data) mutable {
+					Q_UNUSED(readJob);
+					int bytesToAppend = qMin<off_t>(data.size(), actualSize);
+					buffer.append(data.constData(), bytesToAppend);
+					actualSize -= bytesToAppend;
+
+					if(actualSize > 0)
+					{
+						// Keep reading until we get all the data we need.
+						fileJob->read(actualSize);
+						return;
+					}
+					if(!keepOpen)
+					{
+						connect(fileJob, qOverload<KIO::Job*>(&KIO::FileJob::fileClosed), thisRead, [=] {
+							fuse_reply_buf(req, buffer.constData(), buffer.size());
+						});
+						fileJob->close();
+						return;
+					}
+					fuse_reply_buf(req, buffer.constData(), buffer.size());
+					done();
+				});
 			});
-		});
+		};
 		if(alreadyOpen)
-			fileJob->seek(off);
+			readBlock();
+		else
+		{
+			connect(fileJob, &KIO::FileJob::open, thisRead, [=] {
+				remoteNode->m_stat.st_size = fileJob->size();
+				readBlock();
+			});
+		}
 
 		return;
 	}
@@ -1562,11 +1613,8 @@ void KIOFuseVFS::release(fuse_req_t req, fuse_ino_t ino, fuse_file_info *fi)
 	fuse_reply_err(req, 0); // Ignored anyway
 
 	auto fileJobNode = std::dynamic_pointer_cast<KIOFuseRemoteFileJobBasedFileNode>(node);
-	if(!node->m_openCount && fileJobNode && fileJobNode->m_readJob)
-	{
-		fileJobNode->m_readJob->close();
-		fileJobNode->m_readJob = nullptr;
-	}
+	if(!node->m_openCount && fileJobNode)
+		fileJobNode->closeReadJob();
 
 	auto remoteFileNode = std::dynamic_pointer_cast<KIOFuseRemoteCacheBasedFileNode>(node);
 	if(node->m_openCount || !remoteFileNode || !remoteFileNode->m_localCache)

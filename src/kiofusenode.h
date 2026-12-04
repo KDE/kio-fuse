@@ -15,6 +15,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QTimer>
 #include <QUrl>
 #include <QString>
 
@@ -123,6 +124,16 @@ public:
 	QPointer<KIO::FileJob> m_readJob;
 	bool m_reading = false;
 	std::deque<std::function<void()>> m_waitingReads;
+	QTimer *m_idleTimer = nullptr; // Owned by m_readJob
+
+	void closeReadJob()
+	{
+		if(!m_readJob)
+			return;
+		m_idleTimer->stop();
+		m_readJob->close();
+		m_readJob = nullptr;
+	}
 };
 
 class KIOFuseSymLinkNode : public KIOFuseRemoteNodeInfo, public KIOFuseNode {
