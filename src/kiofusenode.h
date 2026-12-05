@@ -123,6 +123,7 @@ public:
 	using KIOFuseRemoteFileNode::KIOFuseRemoteFileNode;
 	QPointer<KIO::FileJob> m_readJob;
 	bool m_reading = false;
+	bool m_renaming = false;
 	std::deque<std::function<void()>> m_waitingReads;
 	QTimer *m_idleTimer = nullptr; // Owned by m_readJob
 
@@ -133,6 +134,16 @@ public:
 		m_idleTimer->stop();
 		m_readJob->close();
 		m_readJob = nullptr;
+	}
+
+	void startWaitingReads()
+	{
+		while(!m_reading && !m_renaming && !m_waitingReads.empty())
+		{
+			const auto next = m_waitingReads.front();
+			m_waitingReads.pop_front();
+			next();
+		}
 	}
 };
 

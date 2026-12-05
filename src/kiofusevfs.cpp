@@ -1141,22 +1141,57 @@ void KIOFuseVFS::rename(fuse_req_t req, fuse_ino_t parent, const char *name, fus
 	auto url = addPathElements(that->remoteUrl(remoteParent), {QString::fromUtf8(name)}),
 	     newUrl = addPathElements(that->remoteUrl(remoteNewParent), {newNameStr});
 
-	auto *job = KIO::rename(url, newUrl, (flags & RENAME_NOREPLACE) ? KIO::DefaultFlags : KIO::Overwrite);
-	that->connect(job, &KIO::SimpleJob::finished, that, [=] {
-		if(job->error())
-			fuse_reply_err(req, kioErrorToFuseError(job->error()));
-		else
-		{
-			if(replacedNode)
-				that->markNodeDeleted(replacedNode);
+	std::vector<std::shared_ptr<KIOFuseRemoteFileJobBasedFileNode>> fileJobNodes;
+	for(const auto &affectedNode : {node, replacedNode})
+	{
+		if(auto fileJobNode = std::dynamic_pointer_cast<KIOFuseRemoteFileJobBasedFileNode>(affectedNode))
+			fileJobNodes.push_back(fileJobNode);
+	}
 
-			that->reparentNode(node, newParentNode->m_stat.st_ino);
-			node->m_nodeName = newNameStr;
+	const auto startRename = [=] {
+		auto *job = KIO::rename(url, newUrl, (flags & RENAME_NOREPLACE) ? KIO::DefaultFlags : KIO::Overwrite);
+		that->connect(job, &KIO::SimpleJob::finished, that, [=] {
+			if(job->error())
+				fuse_reply_err(req, kioErrorToFuseError(job->error()));
+			else
+			{
+				if(replacedNode)
+					that->markNodeDeleted(replacedNode);
 
-			clock_gettime(CLOCK_REALTIME, &node->m_stat.st_ctim);
-			fuse_reply_err(req, 0);
-		}
-	});
+				that->reparentNode(node, newParentNode->m_stat.st_ino);
+				node->m_nodeName = newNameStr;
+
+				clock_gettime(CLOCK_REALTIME, &node->m_stat.st_ctim);
+				fuse_reply_err(req, 0);
+			}
+
+			for(const auto &fileJobNode : fileJobNodes)
+			{
+				fileJobNode->m_renaming = false;
+				fileJobNode->startWaitingReads();
+			}
+		});
+	};
+
+	// SMB can't rename or replace a file that is open
+	auto openFiles = std::make_shared<int>(0);
+	for(const auto &fileJobNode : fileJobNodes)
+	{
+		fileJobNode->m_renaming = true;
+		if(!fileJobNode->m_readJob)
+			continue;
+
+		*openFiles += 1;
+		connect(fileJobNode->m_readJob, &KIO::FileJob::result, that, [=] {
+			*openFiles -= 1;
+			if(*openFiles == 0)
+				startRename();
+		});
+		if(!fileJobNode->m_reading)
+			fileJobNode->closeReadJob();
+	}
+	if(*openFiles == 0)
+		startRename();
 }
 
 static void appendDirentry(std::vector<char> &dirbuf, fuse_req_t req, const char *name, const struct stat *stbuf)
@@ -1351,7 +1386,7 @@ void KIOFuseVFS::read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fu
 		const bool alreadyOpen = remoteNode->m_readJob;
 		const bool keepOpen = alreadyOpen || (that->m_openReadJobs < MAX_OPEN_READ_JOBS && maxWorkersPerHost(url.scheme()) > MAX_OPEN_READ_JOBS);
 
-		if(keepOpen && remoteNode->m_reading)
+		if(remoteNode->m_renaming || (keepOpen && remoteNode->m_reading))
 		{
 			remoteNode->m_waitingReads.push_back([=] { read(req, ino, size, off, nullptr); });
 			return;
@@ -1388,12 +1423,9 @@ void KIOFuseVFS::read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fu
 				return;
 			}
 			remoteNode->m_reading = false;
-			while(!remoteNode->m_reading && !remoteNode->m_waitingReads.empty())
-			{
-				const auto next = remoteNode->m_waitingReads.front();
-				remoteNode->m_waitingReads.pop_front();
-				next();
-			}
+			if(remoteNode->m_renaming)
+				remoteNode->closeReadJob();
+			remoteNode->startWaitingReads();
 			if(!remoteNode->m_reading && remoteNode->m_readJob)
 				remoteNode->m_idleTimer->start(READ_JOB_IDLE_TIMEOUT);
 		};
@@ -1430,12 +1462,15 @@ void KIOFuseVFS::read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fu
 					buffer.append(data.constData(), bytesToAppend);
 					actualSize -= bytesToAppend;
 
-					if(actualSize > 0)
+					if(actualSize > 0 && !data.isEmpty())
 					{
 						// Keep reading until we get all the data we need.
 						fileJob->read(actualSize);
 						return;
 					}
+					// The file got smaller, the next read has to get the new size
+					if(actualSize > 0)
+						remoteNode->closeReadJob();
 					if(!keepOpen)
 					{
 						connect(fileJob, qOverload<KIO::Job*>(&KIO::FileJob::fileClosed), thisRead, [=] {
