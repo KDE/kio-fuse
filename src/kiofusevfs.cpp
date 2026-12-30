@@ -259,8 +259,10 @@ void KIOFuseVFS::stop()
 	// Disarm the QEventLoopLocker
 	m_eventLoopLocker.reset();
 
+	fuse_session_exit(m_fuseSession);
 	fuse_session_unmount(m_fuseSession);
-	fuse_session_destroy(m_fuseSession);
+	// Running jobs still reply to their requests, so it can't be destroyed yet
+	m_stoppedFuseSession.reset(m_fuseSession);
 	m_fuseSession = nullptr;
 
 	// Flush all dirty nodes
