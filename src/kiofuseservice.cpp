@@ -119,7 +119,7 @@ QString KIOFuseService::mountUrl(const QString& remoteUrl, const QDBusMessage& m
 			displayUrl.setPassword({}); // Lets not give back passwords in plaintext...
 			auto errorReply = message.createErrorReply(
 				QStringLiteral("org.kde.KIOFuse.VFS.Error.CannotMount"),
-				QStringLiteral("KIOFuse failed to mount %1: %2").arg(displayUrl.toString(), QLatin1String(strerror(error)))
+				QStringLiteral("KIOFuse failed to mount %1: %2").arg(displayUrl.toString(), QString::fromLocal8Bit(strerror(error)))
 			);
 			QDBusConnection::sessionBus().send(errorReply);
 			return;
